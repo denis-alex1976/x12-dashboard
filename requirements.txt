@@ -5,3 +5,5 @@ openpyxl
 gspread
 google-auth
 gspread-dataframe
+folium
+streamlit-folium

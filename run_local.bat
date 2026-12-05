@@ -1,4 +1,5 @@
 @echo off
-cd /d C:\X12
-streamlit run dashboard.py
+chcp 65001 >nul
+cd /d "%~dp0"
+"%~dp0..\PYTHON_PORTABLE\python.exe" -m streamlit run dashboard.py
 pause

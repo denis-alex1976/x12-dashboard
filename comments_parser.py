@@ -1,3 +1,4 @@
+from pathlib import Path
 """
 Парсер примечаний к ячейкам V (ПП, дата).
 Формат примечания: СУММА_2 ДАТА_2 НОМЕР_2; СУММА_3 ДАТА_3 НОМЕР_3; ...
@@ -6,7 +7,7 @@ import re
 import openpyxl
 from datetime import datetime
 
-EXCEL_PATH = r"C:\ЦЕНТР ИЗЖ\Х\!-Х12.1.xlsm"
+EXCEL_PATH = str((Path(__file__).resolve().parent.parent / "CENTER_IZH_X" / "!-Х12.1.xlsm"))
 SHEET_NAME = "ИСХОДНЫЕ ДАННЫЕ"
 COL_V = 22  # столбец V (ПП, дата)
 

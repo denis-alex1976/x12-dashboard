@@ -1,3 +1,5 @@
-@echo off 
-cd /d "C:\X12" 
-python sync_to_gsheets.py >> sync_log.txt 2>&1
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+"%~dp0..\PYTHON_PORTABLE\python.exe" sync_to_gsheets.py
+pause

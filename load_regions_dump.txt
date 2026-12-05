@@ -1,0 +1,104 @@
+def load_regions():
+    """
+    Читает Google Sheets-лист 'Regions'.
+    Возвращает dict {company_code: [list of branches]}.
+
+    Каждое предприятие может иметь несколько филиалов (например, ООО ВетКультура).
+    Кэшируется на 5 минут.
+    """
+    global _regions_cache
+    now = datetime.now()
+
+    if (_regions_cache['data'] is not None and
+            _regions_cache['time'] is not None and
+            (now - _regions_cache['time']).total_seconds() < REGIONS_TTL):
+        return _regions_cache['data']
+
+    try:
+        worksheet = _get_worksheet(GSHEETS_REGIONS_WORKSHEET)
+        data = worksheet.get_all_values()
+        if not data or len(data) < 2:
+            return {}
+
+        headers = data[0]
+        regions = {}
+        for row in data[1:]:
+            row = row + [''] * (len(headers) - len(row))
+            rec = dict(zip(headers, row))
+
+            code = rec.get('Код \nхоз-ва', '').strip() or rec.get('Код хоз-ва', '').strip()
+            if not code:
+                continue
+
+            primary = rec.get('Основной \nМенеджер', '').strip() or rec.get('Основной Менеджер', '').strip()
+
+            # Парсим JSONL из колонки «Адрес»
+            address_raw = rec.get('Адрес', '').strip()
+            enterprise_json = parse_enterprise_json(address_raw)
+
+            # Извлекаем координаты из JSONL или из колонок
+            admin = enterprise_json.get('administration', {}) or {}
+            lat = admin.get('latitude') or rec.get('Широта', '').strip() or None
+            lon = admin.get('longitude') or rec.get('Долгота', '').strip() or None
+            distance_val = admin.get('distance_from_start_km') or rec.get('Расстояние', '').strip() or None
+
+            # Животные
+            livestock_summary = enterprise_json.get('livestock_summary', {}) or {}
+            animal_type = rec.get('Вид животных', '').strip() or None
+            livestock_raw = rec.get('Поголовье', '').strip() or None
+
+            # Площадки
+            production_sites = enterprise_json.get('production_sites', []) or []
+            production_sites_count = enterprise_json.get('production_sites_count', 0) or 0
+
+            # Контакты
+            contacts = enterprise_json.get('contacts', {}) or {}
+
+            # Финансовая стабильность
+            stability_raw = rec.get('Статус', '').strip()
+            try:
+                stability = int(float(stability_raw)) if stability_raw else None
+            except (ValueError, TypeError):
+                stability = None
+
+            branch = {
+                'code': code,
+                'name': rec.get('Наименование хозяйства', '').strip(),
+                'oblast': rec.get('Область', '').strip(),
+                'raion': rec.get('Район', '').strip(),
+                'primary_manager': primary,
+                'substitute_manager': rec.get('Подмена', '').strip() or None,
+                'latitude': lat,
+                'longitude': lon,
+                'address': address_raw or None,
+                'office_coords': rec.get('Координаты офиса', '').strip() or None,
+                'distance': distance_val,
+                # Животные
+                'animal_type': animal_type,
+                'livestock_raw': livestock_raw,
+                'total_animals': livestock_summary.get('total_animals', 0),
+                'milking_cows': livestock_summary.get('milking_cows', 0),
+                'pigs_count': livestock_summary.get('pigs_count', 0),
+                'poultry': livestock_summary.get('poultry', {}),
+                # Площадки
+                'production_sites_count': production_sites_count,
+                'production_sites': production_sites,
+                # Контакты
+                'contacts': contacts,
+                # Финансы
+                'stability': stability,
+                # Полный JSONL (для карточки)
+                'enterprise_json': enterprise_json,
+            }
+
+            regions.setdefault(code, []).append(branch)
+
+        _regions_cache['data'] = regions
+        _regions_cache['time'] = now
+        return regions
+    except Exception as e:
+        print(f"Ошибка чтения Regions: {e}")
+        # Возвращаем старый кэш, если есть
+        if _regions_cache['data'] is not None:
+            return _regions_cache['data']
+        return {}

@@ -1,3 +1,4 @@
+from pathlib import Path
 import pandas as pd
 import json
 import os
@@ -14,7 +15,7 @@ except Exception:
     def parse_comment(text):
         return []
 
-EXCEL_PATH = r"C:\ЦЕНТР ИЗЖ\Х\!-Х12.1.xlsm"
+EXCEL_PATH = str((Path(__file__).resolve().parent.parent / "CENTER_IZH_X" / "!-Х12.1.xlsm"))
 SHEET_NAME = "ИСХОДНЫЕ ДАННЫЕ"
 DB_PATH = "database.json"
 CACHE_DURATION = 600
@@ -164,7 +165,7 @@ COMPANY_FLAGS_COLUMNS = ['company_code', 'company_name', 'blacklist',
 
 TRUST_LIMITS_COLUMNS = ['threshold', 'amount']
 
-USERS_CACHE_TTL = 30
+USERS_CACHE_TTL = 180
 
 
 # === ТРАНСЛИТЕРАЦИЯ И ПАРОЛИ ===
@@ -219,7 +220,21 @@ _gsheets_spreadsheet = None
 _worksheets_cache = {}
 _users_cache = {'data': None, 'time': None}
 _summary_cache = {'data': None, 'time': None}
-SUMMARY_TTL = 300  # 5 минут
+SUMMARY_TTL = 900  # 15 минут
+_regions_cache = {'data': None, 'time': None}
+REGIONS_TTL = 900  # 15 минут
+_flags_cache = {'data': None, 'time': None}
+FLAGS_TTL = 900  # 15 минут
+_trust_cache = {'data': None, 'time': None}
+TRUST_TTL = 900  # 15 минут
+_admin_settings_cache = {'data': None, 'time': None}
+ADMIN_SETTINGS_TTL = 900  # 15 минут
+_plans_cache = {'data': None, 'time': None}
+PLANS_TTL = 900  # 15 минут
+_bonus_cache = {'data': None, 'time': None}
+BONUS_TTL = 900  # 15 минут
+_region_managers_cache = {'data': None, 'time': None}
+REGION_MANAGERS_TTL = 900  # 15 минут
 
 
 def _get_gsheets_creds():
@@ -264,8 +279,17 @@ def _invalidate_users_cache():
 
 
 def _invalidate_summary_cache():
-    global _summary_cache
+    global _summary_cache, _regions_cache, _flags_cache
+    global _trust_cache, _admin_settings_cache, _plans_cache, _bonus_cache
+    global _region_managers_cache
     _summary_cache = {'data': None, 'time': None}
+    _regions_cache = {'data': None, 'time': None}
+    _flags_cache = {'data': None, 'time': None}
+    _trust_cache = {'data': None, 'time': None}
+    _admin_settings_cache = {'data': None, 'time': None}
+    _plans_cache = {'data': None, 'time': None}
+    _bonus_cache = {'data': None, 'time': None}
+    _region_managers_cache = {'data': None, 'time': None}
 
 
 # === ДАННЫЕ ИЗ GOOGLE SHEETS ===
@@ -461,6 +485,18 @@ def get_recent_logins(limit=50):
 # === НАСТРОЙКИ БОНУСОВ И ADMIN_SETTINGS ===
 
 def get_bonus_settings():
+    """
+    Читает настройки бонусов из BonusSettings (строка 'settings').
+    Кэшируется на 5 минут.
+    """
+    global _bonus_cache
+    now = datetime.now()
+
+    if (_bonus_cache['data'] is not None and
+            _bonus_cache['time'] is not None and
+            (now - _bonus_cache['time']).total_seconds() < BONUS_TTL):
+        return _bonus_cache['data']
+
     try:
         worksheet = _get_worksheet(GSHEETS_BONUS_WORKSHEET)
         data = worksheet.get_all_values()
@@ -473,16 +509,22 @@ def get_bonus_settings():
                     settings = json.loads(row[1])
                     result = dict(DEFAULT_BONUS_SETTINGS)
                     result.update(settings)
+                    _bonus_cache['data'] = result
+                    _bonus_cache['time'] = now
                     return result
                 except json.JSONDecodeError:
                     print("Не удалось распарсить JSON настроек бонусов")
                     return dict(DEFAULT_BONUS_SETTINGS)
 
-        return dict(DEFAULT_BONUS_SETTINGS)
+        default = dict(DEFAULT_BONUS_SETTINGS)
+        _bonus_cache['data'] = default
+        _bonus_cache['time'] = now
+        return default
     except Exception as e:
         print(f"Ошибка чтения BonusSettings: {e}")
+        if _bonus_cache['data'] is not None:
+            return _bonus_cache['data']
         return dict(DEFAULT_BONUS_SETTINGS)
-
 
 def save_bonus_settings(settings):
     try:
@@ -505,6 +547,8 @@ def save_bonus_settings(settings):
         else:
             worksheet.append_row(['settings', json_str], value_input_option='RAW')
 
+        global _bonus_cache
+        _bonus_cache = {'data': None, 'time': None}
         return True
     except Exception as e:
         print(f"Ошибка сохранения BonusSettings: {e}")
@@ -512,7 +556,18 @@ def save_bonus_settings(settings):
 
 
 def get_admin_settings():
-    """Читает admin_settings из BonusSettings (строка 'admin_settings')."""
+    """
+    Читает admin_settings из BonusSettings (строка 'admin_settings').
+    Кэшируется на 5 минут.
+    """
+    global _admin_settings_cache
+    now = datetime.now()
+
+    if (_admin_settings_cache['data'] is not None and
+            _admin_settings_cache['time'] is not None and
+            (now - _admin_settings_cache['time']).total_seconds() < ADMIN_SETTINGS_TTL):
+        return _admin_settings_cache['data']
+
     try:
         worksheet = _get_worksheet(GSHEETS_BONUS_WORKSHEET)
         data = worksheet.get_all_values()
@@ -525,16 +580,22 @@ def get_admin_settings():
                     settings = json.loads(row[1])
                     result = dict(DEFAULT_ADMIN_SETTINGS)
                     result.update(settings)
+                    _admin_settings_cache['data'] = result
+                    _admin_settings_cache['time'] = now
                     return result
                 except json.JSONDecodeError:
                     print("Не удалось распарсить admin_settings")
                     return dict(DEFAULT_ADMIN_SETTINGS)
 
-        return dict(DEFAULT_ADMIN_SETTINGS)
+        default = dict(DEFAULT_ADMIN_SETTINGS)
+        _admin_settings_cache['data'] = default
+        _admin_settings_cache['time'] = now
+        return default
     except Exception as e:
         print(f"Ошибка чтения admin_settings: {e}")
+        if _admin_settings_cache['data'] is not None:
+            return _admin_settings_cache['data']
         return dict(DEFAULT_ADMIN_SETTINGS)
-
 
 def save_admin_settings(settings):
     """Сохраняет admin_settings в BonusSettings (строка 'admin_settings')."""
@@ -571,7 +632,16 @@ def load_company_flags():
     """
     Читает лист CompanyFlags.
     Возвращает dict {company_code: {...}}.
+    Кэшируется на 5 минут.
     """
+    global _flags_cache
+    now = datetime.now()
+
+    if (_flags_cache['data'] is not None and
+            _flags_cache['time'] is not None and
+            (now - _flags_cache['time']).total_seconds() < FLAGS_TTL):
+        return _flags_cache['data']
+
     try:
         worksheet = _get_worksheet(GSHEETS_COMPANY_FLAGS_WORKSHEET)
         data = worksheet.get_all_values()
@@ -600,9 +670,14 @@ def load_company_flags():
                 'date_added': rec.get('date_added', '').strip(),
                 'added_by': rec.get('added_by', '').strip(),
             }
+
+        _flags_cache['data'] = flags
+        _flags_cache['time'] = now
         return flags
     except Exception as e:
         print(f"Ошибка чтения CompanyFlags: {e}")
+        if _flags_cache['data'] is not None:
+            return _flags_cache['data']
         return {}
 
 
@@ -687,7 +762,16 @@ def load_trust_limits():
     """
     Читает лист TrustLimits.
     Возвращает dict {'threshold_1': 5000, 'threshold_2': 7000, 'threshold_3': 10000}.
+    Кэшируется на 5 минут.
     """
+    global _trust_cache
+    now = datetime.now()
+
+    if (_trust_cache['data'] is not None and
+            _trust_cache['time'] is not None and
+            (now - _trust_cache['time']).total_seconds() < TRUST_TTL):
+        return _trust_cache['data']
+
     try:
         worksheet = _get_worksheet(GSHEETS_TRUST_LIMITS_WORKSHEET)
         data = worksheet.get_all_values()
@@ -710,9 +794,13 @@ def load_trust_limits():
             except (ValueError, TypeError):
                 pass
 
+        _trust_cache['data'] = limits
+        _trust_cache['time'] = now
         return limits
     except Exception as e:
         print(f"Ошибка чтения TrustLimits: {e}")
+        if _trust_cache['data'] is not None:
+            return _trust_cache['data']
         return dict(DEFAULT_TRUST_LIMITS)
 
 
@@ -722,7 +810,16 @@ def load_regions():
     Возвращает dict {company_code: [list of branches]}.
 
     Каждое предприятие может иметь несколько филиалов (например, ООО ВетКультура).
+    Кэшируется на 5 минут.
     """
+    global _regions_cache
+    now = datetime.now()
+
+    if (_regions_cache['data'] is not None and
+            _regions_cache['time'] is not None and
+            (now - _regions_cache['time']).total_seconds() < REGIONS_TTL):
+        return _regions_cache['data']
+
     try:
         worksheet = _get_worksheet(GSHEETS_REGIONS_WORKSHEET)
         data = worksheet.get_all_values()
@@ -802,9 +899,14 @@ def load_regions():
 
             regions.setdefault(code, []).append(branch)
 
+        _regions_cache['data'] = regions
+        _regions_cache['time'] = now
         return regions
     except Exception as e:
         print(f"Ошибка чтения Regions: {e}")
+        # Возвращаем старый кэш, если есть
+        if _regions_cache['data'] is not None:
+            return _regions_cache['data']
         return {}
 
 
@@ -836,7 +938,16 @@ def load_region_managers():
     Читает Google Sheets-лист 'Regions'.
     Возвращает dict {raion: primary_manager} — закрепление районов за менеджерами.
     Только строки без кода предприятия.
+    Кэшируется на 5 минут.
     """
+    global _region_managers_cache
+    now = datetime.now()
+
+    if (_region_managers_cache['data'] is not None and
+            _region_managers_cache['time'] is not None and
+            (now - _region_managers_cache['time']).total_seconds() < REGION_MANAGERS_TTL):
+        return _region_managers_cache['data']
+
     try:
         worksheet = _get_worksheet(GSHEETS_REGIONS_WORKSHEET)
         data = worksheet.get_all_values()
@@ -863,9 +974,13 @@ def load_region_managers():
 
             result[raion] = primary
 
+        _region_managers_cache['data'] = result
+        _region_managers_cache['time'] = now
         return result
     except Exception as e:
         print(f"Ошибка чтения RegionManagers: {e}")
+        if _region_managers_cache['data'] is not None:
+            return _region_managers_cache['data']
         return {}
 
 
@@ -873,7 +988,16 @@ def get_plans_settings():
     """
     Читает настройки планов из Google Sheets-листа 'Plans'.
     Возвращает dict.
+    Кэшируется на 5 минут.
     """
+    global _plans_cache
+    now = datetime.now()
+
+    if (_plans_cache['data'] is not None and
+            _plans_cache['time'] is not None and
+            (now - _plans_cache['time']).total_seconds() < PLANS_TTL):
+        return _plans_cache['data']
+
     try:
         worksheet = _get_worksheet(GSHEETS_PLANS_WORKSHEET)
         data = worksheet.get_all_values()
@@ -891,14 +1015,21 @@ def get_plans_settings():
                         merged_plans = dict(DEFAULT_PLANS_SETTINGS['plans'])
                         merged_plans.update(settings['plans'])
                         result['plans'] = merged_plans
+                    _plans_cache['data'] = result
+                    _plans_cache['time'] = now
                     return result
                 except json.JSONDecodeError:
                     print("Не удалось распарсить plans")
                     return dict(DEFAULT_PLANS_SETTINGS)
 
-        return dict(DEFAULT_PLANS_SETTINGS)
+        default = dict(DEFAULT_PLANS_SETTINGS)
+        _plans_cache['data'] = default
+        _plans_cache['time'] = now
+        return default
     except Exception as e:
         print(f"Ошибка чтения Plans: {e}")
+        if _plans_cache['data'] is not None:
+            return _plans_cache['data']
         return dict(DEFAULT_PLANS_SETTINGS)
 
 
@@ -940,6 +1071,9 @@ def save_plans_settings(settings):
         else:
             worksheet.append_row(['plans', json_str], value_input_option='RAW')
 
+        # Сбрасываем кэш, чтобы следующий get_plans_settings() вернул свежие данные
+        global _plans_cache
+        _plans_cache = {'data': None, 'time': None}
         return True
     except Exception as e:
         print(f"Ошибка сохранения Plans: {e}")
@@ -1552,46 +1686,28 @@ def get_debt_summary(df, period_selection=None, manager=None):
         sales_only['СУД'] = 0
     sales_only['СУД'] = pd.to_numeric(sales_only['СУД'], errors='coerce').fillna(0).astype(int)
 
-    debt = 0.0
-    court = 0.0
-    overpay = 0.0
-
-    for _, row in sales_only.iterrows():
-        row_id = row.get('row_id')
-        inv_amt = float(row.get('invoice_amount') or 0)
-        paid = float(pay_by_row.get(row_id, 0.0))
-
-        paid_part = min(paid, inv_amt)
-        overpay_part = max(0.0, paid - inv_amt)
-        unpaid = inv_amt - paid_part
-
-        overpay += overpay_part
-
-        is_court = int(row.get('СУД', 0)) == 1
-        if is_court:
-            court += unpaid
-        else:
-            debt += unpaid
+    inv_arr = sales_only['invoice_amount'].astype(float)
+    paid_arr = sales_only['row_id'].map(pay_by_row).fillna(0.0).astype(float)
+    paid_part_arr = paid_arr.clip(upper=inv_arr)
+    overpay = float((paid_arr - inv_arr).clip(lower=0.0).sum())
+    unpaid_arr = inv_arr - paid_part_arr
+    court_mask = (sales_only['СУД'] == 1)
+    court = float(unpaid_arr[court_mask].sum())
+    debt = float(unpaid_arr[~court_mask].sum())
 
     # % дебиторки — реальный (относительно продаж за период)
     percent = (debt / sales * 100) if sales > 0 else 0.0
 
-    # payments_current / payments_old — по старой логике (через ключ счёта)
+    # payments_current / payments_old — раскладываем строго оплаты ВЫБРАННОГО ПЕРИОДА (payments_df)
     sales_period_keys = sales_only[['company', 'invoice_num', 'invoice_date']].drop_duplicates()
 
-    payments_all_filtered = df[df['row_type'] == 'payment']
-    if manager and manager != 'Все менеджеры':
-        payments_all_filtered = payments_all_filtered[payments_all_filtered['manager'] == manager]
-
-    merged = payments_all_filtered.merge(
+    merged = payments_df.merge(
         sales_period_keys,
         on=['company', 'invoice_num', 'invoice_date'],
         how='inner'
     )
     payments_current = float(merged['payment_amount'].sum())
-    payments_old = payments - payments_current
-    if payments_old < 0:
-        payments_old = 0
+    payments_old = max(0.0, payments - payments_current)
 
     return {
         'sales': sales,
@@ -1681,34 +1797,22 @@ def get_debt_structure(df, period_selection=None, manager=None):
     sales['СУД'] = pd.to_numeric(sales['СУД'], errors='coerce').fillna(0).astype(int)
 
     now = pd.Timestamp.now()
-    rows = []
-    for _, row in sales.iterrows():
-        if int(row.get('СУД', 0)) == 1:
-            continue
-        inv_amt = float(row.get('invoice_amount') or 0)
-        paid = float(pay_by_row.get(row.get('row_id'), 0.0))
-        debt = max(0.0, inv_amt - min(paid, inv_amt))
-        if debt <= 0.5:
-            continue
-        inv_date = row.get('invoice_date')
-        days = (now - inv_date).days if pd.notna(inv_date) else 0
-        if days <= 30:
-            cat = '0-30'
-        elif days <= 60:
-            cat = '31-60'
-        elif days <= 90:
-            cat = '61-90'
-        elif days <= 120:
-            cat = '91-120'
-        else:
-            cat = '120+'
-        rows.append({'category': cat, 'debt': debt})
-
-    if not rows:
+    non_court = sales[sales['СУД'] != 1].copy()
+    if non_court.empty:
         return pd.DataFrame(columns=['category', 'amount', 'count'])
-
-    tmp = pd.DataFrame(rows)
-    result = tmp.groupby('category').agg(
+    inv_v = non_court['invoice_amount'].astype(float)
+    paid_v = non_court['row_id'].map(pay_by_row).fillna(0.0).astype(float)
+    non_court['debt'] = (inv_v - paid_v.clip(upper=inv_v)).clip(lower=0.0)
+    non_court = non_court[non_court['debt'] > 0.5]
+    if non_court.empty:
+        return pd.DataFrame(columns=['category', 'amount', 'count'])
+    days_s = (now - non_court['invoice_date']).dt.days.fillna(0)
+    non_court['category'] = pd.cut(
+        days_s,
+        bins=[-10**9, 30, 60, 90, 120, 10**9],
+        labels=['0-30', '31-60', '61-90', '91-120', '120+']
+    ).astype(str)
+    result = non_court.groupby('category', observed=True).agg(
         amount=('debt', 'sum'),
         count=('debt', 'count')
     ).reset_index()
@@ -1785,7 +1889,7 @@ def get_debt_companies(df, period_selection=None, manager=None):
     rows = []
     for code, m in summary.items():
         if manager and manager != 'Все менеджеры':
-            if m.get('manager') != manager:
+            if (m.get('active_manager') or m.get('manager')) != manager:
                 continue
         debt = m.get('debt_amount', 0.0)
         if debt <= 0.5:
@@ -1793,7 +1897,8 @@ def get_debt_companies(df, period_selection=None, manager=None):
         rows.append({
             'company_code': m.get('company_code') or code,
             'company': m.get('company_name') or '',
-            'manager': m.get('manager') or '',
+            'manager': m.get('active_manager') or m.get('manager') or '',
+            'debt_author': format_debt_authors(m),
             'total_debt': debt,
             'debt_days_max': m.get('debt_days_max', 0),
         })
@@ -2435,8 +2540,9 @@ def get_company_metrics(company_code, df_company, flags, admin_settings, trust_l
 
         overpay_total += overpay
 
-        # Привязка — к АКТИВНОМУ менеджеру предприятия
-        target_mgr = active_mgr if active_mgr else row_manager
+        # Привязка — к менеджеру КОНКРЕТНОЙ строки.
+        # active_mgr — только fallback, если в строке нет менеджера.
+        target_mgr = row_manager if row_manager and row_manager != '—' else active_mgr
 
         # Пометка, если строка от ДРУГОГО менеджера
         is_transferred = (row_manager != target_mgr)
@@ -3121,6 +3227,34 @@ def get_independent_counts(summary, manager_filter=None):
     return counts
 
 
+
+
+def format_debt_authors(m):
+    """
+    Возвращает строку «Автор долга» для предприятия.
+    Пусто, если долг полностью на основном менеджере.
+    Иначе: «Основной сумма + Подменный1 сумма + ...».
+    Основной — всегда первый (даже с суммой 0).
+    Суммы — целые, разделитель тысяч — пробел.
+    """
+    active = m.get('active_manager') or m.get('manager')
+    dbm = m.get('debt_by_manager') or {}
+    if not active or not dbm:
+        return ''
+    if len(dbm) == 1 and active in dbm:
+        return ''
+    parts = []
+    active_sum = dbm.get(active, 0)
+    parts.append(f"{active} {int(round(active_sum)):,}".replace(',', ' '))
+    others = sorted(
+        [(k, v) for k, v in dbm.items() if k != active],
+        key=lambda x: -x[1]
+    )
+    for mgr, amount in others:
+        parts.append(f"{mgr} {int(round(amount)):,}".replace(',', ' '))
+    return ' + '.join(parts)
+
+
 def get_companies_with_metki_df(summary, manager_filter=None):
     """
     Возвращает DataFrame со всеми предприятиями и их метками.
@@ -3154,7 +3288,8 @@ def get_companies_with_metki_df(summary, manager_filter=None):
             'company_name': m.get('company_name') or '',
             'oblast': m.get('oblast') or '',
             'raion': m.get('raion') or '',
-            'manager': m.get('manager') or '',
+            'manager': m.get('active_manager') or m.get('manager') or '',
+            'debt_author': format_debt_authors(m),
             'managers_with_debt': ', '.join(sorted(m.get('debt_by_manager', {}).keys())) or '',
             'managers_set': list(m.get('managers_set', set())),
             'debt_amount': m.get('debt_amount', 0.0),

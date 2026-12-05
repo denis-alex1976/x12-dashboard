@@ -4,9 +4,11 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime, timedelta
+import importlib
 import json
 import os
 import data_loader
+importlib.reload(data_loader)
 
 st.set_page_config(
     page_title="X12.1 — Дашборд продаж",
@@ -65,6 +67,7 @@ STATUS_COLORS = {
 USER_TABS = [
     ('tab0', "📋 План"),
     ('tab1', "🏢 Предприятия"),
+    ('tab8', "📚 Картотека"),
     ('tab2', "📍 Районы"),
     ('tab3', "🗺️ Области"),
     ('tab4', "🔬 Исследования"),
@@ -131,9 +134,17 @@ def short_ua(ua):
     return ua[:40] + ('...' if len(ua) > 40 else '')
 
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=900, show_spinner="Загрузка данных X12...")
 def load_data():
     return data_loader.load_all_data()
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_cached_summary_and_regions(_df):
+    adm = data_loader.get_admin_settings()
+    tr = data_loader.load_trust_limits()
+    sm = data_loader.get_summary_cached(_df, admin_settings=adm, trust_limits=tr)
+    rg = data_loader.load_regions()
+    return adm, tr, sm, rg
 
 
 def check_auth():
@@ -602,6 +613,26 @@ def render_access_tab():
                 key="res_allow_plans"
             )
 
+            # === КАРТОТЕКА ===
+            st.markdown("**📚 Картотека предприятий**")
+            new_allow_view_enterprises = st.checkbox(
+                "👁️ Показывать вкладку «📚 Картотека»",
+                value=admin_settings.get('allow_view_enterprises', False),
+                key="res_allow_view_enterprises",
+                help="Включает вкладку для всех ролей (кроме гостя). "
+                     "Для админов — дополнительно нужен чекбокс ниже."
+            )
+            new_allow_admins_enterprises = st.checkbox(
+                "👤 Показывать картотеку админам",
+                value=admin_settings.get('allow_admins_enterprises', False),
+                key="res_allow_admins_enterprises",
+                help="Если выключено — вкладка видна только суперадмину "
+                     "и (при включённом выше) менеджерам."
+            )
+
+            st.divider()
+
+
             # Видимость
             st.markdown("**👁️ Видимость**")
             new_show_trust = st.checkbox(
@@ -621,6 +652,8 @@ def render_access_tab():
                 new_settings['allow_admins_bonus_settings'] = new_allow_bonus
                 new_settings['allow_admins_plans_edit'] = new_allow_plans
                 new_settings['show_trust_limits'] = new_show_trust
+                new_settings['allow_view_enterprises'] = new_allow_view_enterprises
+                new_settings['allow_admins_enterprises'] = new_allow_admins_enterprises
 
                 if data_loader.save_admin_settings(new_settings):
                     st.success("✅ Разрешения сохранены")
@@ -1342,6 +1375,1097 @@ def render_admin_settings(summary, selected_manager):
                 st.rerun()
 
 
+# ============================================================
+# ВКЛАДКА «📚 КАРТОТЕКА» — ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ============================================================
+
+def get_allowed_raions(summary, regions_map, user_role, user_binding):
+    """
+    Возвращает set районов, доступных пользователю.
+
+    - super_admin / admin → None (все)
+    - manager с binding → set районов, где active_manager == binding
+    - guest → set() (пусто)
+    """
+    if user_role in ('super_admin', 'admin'):
+        return None  # все
+
+    if user_role == 'manager' and user_binding:
+        allowed = set()
+        for code, m in summary.items():
+            if m.get('active_manager') == user_binding:
+                raion = m.get('raion')
+                if raion:
+                    allowed.add(raion)
+        return allowed
+
+    return set()  # guest или manager без binding
+
+
+def get_allowed_codes(summary, regions_map, user_role, user_binding):
+    """
+    Возвращает set кодов предприятий (ключей summary), доступных пользователю.
+
+    - super_admin / admin → None (все)
+    - manager с binding → set ключей, где active_manager == binding
+    - guest → set() (пусто)
+    """
+    if user_role in ('super_admin', 'admin'):
+        return None  # все
+
+    if user_role == 'manager' and user_binding:
+        allowed = set()
+        for code, m in summary.items():
+            if m.get('active_manager') == user_binding:
+                allowed.add(code)
+        return allowed
+
+    return set()  # guest или manager без binding
+
+
+def apply_enterprise_filters(summary, regions_map, filters):
+    """
+    Применяет фильтры к summary, возвращает список ключей (code|raion).
+
+    filters — dict:
+        'allowed_codes' — set доступных ключей (None = все)
+        'raions'        — list районов (пусто = все)
+        'statuses'      — list статусов (пусто = все)
+        'stabilities'   — list 1/2/3/'none' (пусто = все)
+        'animal_types'  — list 'krs'/'pigs'/'poultry' (пусто = все)
+        'coords'        — 'all' / 'with' / 'without'
+        'managers'      — list менеджеров (пусто = все)
+        'search'        — строка поиска (пусто = все)
+        'sort'          — 'name' / 'debt' / 'stability'
+    """
+    allowed_codes = filters.get('allowed_codes')
+    raions = filters.get('raions') or []
+    statuses = filters.get('statuses') or []
+    stabilities = filters.get('stabilities') or []
+    animal_types = filters.get('animal_types') or []
+    coords = filters.get('coords', 'all')
+    managers = filters.get('managers') or []
+    search = (filters.get('search') or '').strip().lower()
+
+    result = []
+
+    for code, m in summary.items():
+        # Доступ
+        if allowed_codes is not None and code not in allowed_codes:
+            continue
+
+        # Район
+        if raions and m.get('raion') not in raions:
+            continue
+
+        # Статус
+        if statuses and m.get('status') not in statuses:
+            continue
+
+        # Стабильность
+        if stabilities:
+            stab = m.get('stability')
+            if stab is None:
+                if 'none' not in stabilities:
+                    continue
+            elif stab not in stabilities:
+                continue
+
+        # Вид животных
+        if animal_types:
+            has_krs = (m.get('total_animals', 0) or 0) > 0 or (m.get('milking_cows', 0) or 0) > 0
+            has_pigs = (m.get('pigs_count', 0) or 0) > 0
+            has_poultry = bool((m.get('poultry') or {}).get('type'))
+
+            match = False
+            if 'krs' in animal_types and has_krs:
+                match = True
+            if 'pigs' in animal_types and has_pigs:
+                match = True
+            if 'poultry' in animal_types and has_poultry:
+                match = True
+            if not match:
+                continue
+
+        # Наличие координат
+        if coords in ('with', 'without'):
+            branches = regions_map.get(m.get('company_code') or '', [])
+            has_coords = False
+            for br in branches:
+                if br.get('raion') == m.get('raion') and br.get('latitude') and br.get('longitude'):
+                    has_coords = True
+                    break
+            if coords == 'with' and not has_coords:
+                continue
+            if coords == 'without' and has_coords:
+                continue
+
+        # Менеджер
+        if managers:
+            active_mgr = m.get('active_manager') or m.get('manager')
+            if active_mgr not in managers:
+                continue
+
+        # Поиск
+        if search:
+            name = (m.get('company_name') or '').lower()
+            code_str = (m.get('company_code') or code).lower()
+            if search not in name and search not in code_str:
+                continue
+
+        result.append(code)
+
+    # === СОРТИРОВКА ===
+    sort_mode = filters.get('sort', 'name')
+
+    if sort_mode == 'name':
+        result.sort(key=lambda c: (summary.get(c, {}).get('company_name') or '').lower())
+    elif sort_mode == 'debt':
+        result.sort(key=lambda c: summary.get(c, {}).get('debt_amount', 0), reverse=True)
+    elif sort_mode == 'stability':
+        def stab_key(c):
+            s = summary.get(c, {}).get('stability')
+            return s if s is not None else 99
+        result.sort(key=stab_key)
+
+    return result
+
+
+def render_enterprise_filters(summary, regions_map, allowed_raions, allowed_codes, user_role):
+    """
+    Рендерит фильтры для вкладки «📚 Картотека».
+    Возвращает dict с выбранными значениями.
+
+    - allowed_raions — set районов (None = все)
+    - allowed_codes — set ключей (None = все)
+    - user_role — 'super_admin' / 'admin' / 'manager' / 'guest'
+    """
+    filters = {}
+
+    with st.expander("🔍 Фильтры", expanded=False):
+        # === РЯД 1: Район / Статус / Стабильность ===
+        c1, c2, c3 = st.columns(3)
+
+        with c1:
+            all_raions = sorted({
+                m.get('raion') for m in summary.values()
+                if m.get('raion')
+                and (allowed_raions is None or m.get('raion') in allowed_raions)
+            })
+            filters['raions'] = st.multiselect(
+                "📍 Район",
+                all_raions,
+                key="ent_filter_raions"
+            )
+
+        with c2:
+            status_labels = {
+                'new': '🆕 Новое',
+                'returned': '🔄 Камбэки',
+                'working': '✅ Актив',
+                'passive': '😴 Пассив',
+                'lost': '🗑️ Потери',
+                'potential': '🤝 Потенциальное',
+            }
+            all_statuses = sorted({
+                m.get('status') for m in summary.values()
+                if m.get('status')
+            })
+            filters['statuses'] = st.multiselect(
+                "🏷️ Статус",
+                all_statuses,
+                format_func=lambda s: status_labels.get(s, s),
+                key="ent_filter_statuses"
+            )
+
+        with c3:
+            stab_options = [1, 2, 3, 'none']
+            filters['stabilities'] = st.multiselect(
+                "💚 Стабильность",
+                stab_options,
+                format_func=lambda s: {
+                    1: '💚 1 — Высокая',
+                    2: '🟡 2 — Ограниченная',
+                    3: '🔴 3 — Нестабильная',
+                    'none': '— Без данных',
+                }.get(s, str(s)),
+                key="ent_filter_stabilities"
+            )
+
+        # === РЯД 2: Животные / Координаты / Менеджер ===
+        c4, c5, c6 = st.columns(3)
+
+        with c4:
+            filters['animal_types'] = st.multiselect(
+                "🐄 Вид животных",
+                ['krs', 'pigs', 'poultry'],
+                format_func=lambda t: {
+                    'krs': '🐄 КРС',
+                    'pigs': '🐖 Свиньи',
+                    'poultry': '🐔 Птица',
+                }.get(t, t),
+                key="ent_filter_animal_types"
+            )
+
+        with c5:
+            filters['coords'] = st.radio(
+                "📍 Координаты",
+                ['all', 'with', 'without'],
+                format_func=lambda c: {
+                    'all': 'Все',
+                    'with': 'Только с координатами',
+                    'without': 'Только без координат',
+                }.get(c, c),
+                key="ent_filter_coords",
+                horizontal=False
+            )
+
+        with c6:
+            if user_role in ('super_admin', 'admin'):
+                all_managers = sorted({
+                    m.get('active_manager') for m in summary.values()
+                    if m.get('active_manager')
+                })
+                filters['managers'] = st.multiselect(
+                    "👤 Менеджер",
+                    all_managers,
+                    key="ent_filter_managers"
+                )
+            else:
+                filters['managers'] = []
+
+        # === РЯД 3: Поиск + Сортировка ===
+        c7, c8 = st.columns([3, 1])
+
+        with c7:
+            filters['search'] = st.text_input(
+                "🔍 Поиск по названию или коду",
+                key="ent_filter_search",
+                placeholder="Например: Кухчицы или 146"
+            )
+
+        with c8:
+            filters['sort'] = st.selectbox(
+                "↕️ Сортировка",
+                ['name', 'debt', 'stability'],
+                format_func=lambda s: {
+                    'name': 'По названию (А→Я)',
+                    'debt': 'По дебиторке (убыв.)',
+                    'stability': 'По стабильности (1→3)',
+                }.get(s, s),
+                key="ent_filter_sort"
+            )
+
+    # Прокидываем allowed_codes внутрь filters
+    filters['allowed_codes'] = allowed_codes
+
+    return filters
+
+
+def render_cards_subtab(df, summary, regions_map, filtered_codes):
+    """
+    Под-таб «📋 Карточки»: список предприятий + карточка.
+    Пагинация: 50 на страницу.
+    """
+    if not filtered_codes:
+        st.info("Нет предприятий по выбранным фильтрам")
+        return
+
+    # === ПАГИНАЦИЯ ===
+    PAGE_SIZE = 50
+    total = len(filtered_codes)
+    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+
+    page_key = "ent_cards_page"
+    if page_key not in st.session_state:
+        st.session_state[page_key] = 1
+
+    current_page = st.session_state[page_key]
+
+    start = (current_page - 1) * PAGE_SIZE
+    end = start + PAGE_SIZE
+    page_codes = filtered_codes[start:end]
+
+    # === НАВИГАЦИЯ ===
+    nav1, nav2, nav3, nav4, nav5 = st.columns([1, 1, 2, 1, 1])
+    with nav1:
+        if st.button("⏮", key="ent_cards_first", disabled=(current_page == 1)):
+            st.session_state[page_key] = 1
+            st.rerun()
+    with nav2:
+        if st.button("◀", key="ent_cards_prev", disabled=(current_page == 1)):
+            st.session_state[page_key] = max(1, current_page - 1)
+            st.rerun()
+    with nav3:
+        st.markdown(
+            f"<div style='text-align:center;padding-top:6px;'>"
+            f"Страница <b>{current_page}</b> из <b>{total_pages}</b> "
+            f"(всего: {total})</div>",
+            unsafe_allow_html=True
+        )
+    with nav4:
+        if st.button("▶", key="ent_cards_next", disabled=(current_page >= total_pages)):
+            st.session_state[page_key] = min(total_pages, current_page + 1)
+            st.rerun()
+    with nav5:
+        if st.button("⏭", key="ent_cards_last", disabled=(current_page >= total_pages)):
+            st.session_state[page_key] = total_pages
+            st.rerun()
+
+    st.divider()
+
+    # === СПИСОК ===
+    status_labels = {
+        'new': '🆕 Новое',
+        'returned': '🔄 Камбэки',
+        'working': '✅ Актив',
+        'passive': '😴 Пассив',
+        'lost': '🗑️ Потери',
+        'potential': '🤝 Потенциальное',
+    }
+    stab_labels = {1: '💚', 2: '🟡', 3: '🔴', None: '—'}
+
+    # Формируем options для selectbox
+    options = []
+    for key in page_codes:
+        m = summary.get(key, {})
+        name = m.get('company_name') or '—'
+        code = m.get('company_code') or key
+        stab = stab_labels.get(m.get('stability'), '—')
+        options.append(f"{stab} {code} — {name}")
+
+    selected_display = st.selectbox(
+        "Выбери предприятие",
+        options,
+        key="ent_cards_selected",
+    )
+
+    # Определяем key выбранного предприятия
+    if selected_display:
+        idx = options.index(selected_display)
+        selected_key = page_codes[idx]
+        render_enterprise_card(selected_key, summary, regions_map, df)
+    else:
+        st.info("Выбери предприятие из списка")
+
+
+def render_enterprise_card(key, summary, regions_map, df):
+    """
+    Рендерит карточку одного предприятия.
+    key — ключ summary (code|raion)
+    """
+    m = summary.get(key, {})
+    if not m:
+        st.warning("Нет данных по предприятию")
+        return
+
+    # Словари для отображения
+    status_labels = {
+        'new': '🆕 Новое',
+        'returned': '🔄 Камбэки',
+        'working': '✅ Актив',
+        'passive': '😴 Пассив',
+        'lost': '🗑️ Потери',
+        'potential': '🤝 Потенциальное',
+    }
+    stab_labels = {1: '💚', 2: '🟡', 3: '🔴', None: '—'}
+
+    # === ШАПКА ===
+    name = m.get('company_name') or '—'
+    code = m.get('company_code') or key
+    raion = m.get('raion') or '—'
+    oblast = m.get('oblast') or '—'
+    manager = m.get('active_manager') or m.get('manager') or '—'
+
+    stab = m.get('stability')
+    stab_display = {1: '💚 Высокая', 2: '🟡 Ограниченная', 3: '🔴 Нестабильная'}.get(stab, '—')
+
+    st.markdown(f"### {name}")
+    st.markdown(f"**Код:** {code} | **Район:** {raion} | **Область:** {oblast} | **Менеджер:** {manager}")
+    st.markdown(f"**Финансовая стабильность:** {stab_display}")
+
+    st.divider()
+
+    # === БЛОК 1: АДРЕС И КООРДИНАТЫ ===
+    st.markdown("**📍 Адрес и координаты**")
+    col1, col2 = st.columns([2, 1])
+
+    with col1:
+        # Ищем филиал по району
+        branches = regions_map.get(code, [])
+        target_branch = None
+        for br in branches:
+            if br.get('raion') == raion:
+                target_branch = br
+                break
+        if not target_branch and branches:
+            target_branch = branches[0]
+
+        if target_branch:
+            # Адрес — из распарсенного JSONL (administration.address)
+            ej = target_branch.get('enterprise_json') or {}
+            admin = ej.get('administration') or {}
+            address = admin.get('address') or '—'
+
+            distance = target_branch.get('distance') or '—'
+            lat = target_branch.get('latitude')
+            lon = target_branch.get('longitude')
+
+            st.markdown(f"**Адрес:** {address}")
+            st.markdown(f"**Расстояние:** {distance} км")
+            if lat and lon:
+                st.markdown(f"**Координаты:** {lat}, {lon}")
+            else:
+                st.markdown("**Координаты:** —")
+        else:
+            st.markdown("Адрес: —")
+            st.markdown("Расстояние: —")
+
+    with col2:
+        if target_branch and target_branch.get('latitude') and target_branch.get('longitude'):
+            try:
+                import folium
+                from streamlit_folium import st_folium
+                lat = float(target_branch['latitude'])
+                lon = float(target_branch['longitude'])
+                mini_map = folium.Map(location=[lat, lon], zoom_start=12, height=200)
+                folium.Marker([lat, lon], popup=name).add_to(mini_map)
+                st_folium(mini_map, height=200, width=None, key=f"minimap_{key}")
+            except Exception as e:
+                st.caption(f"Карта недоступна: {e}")
+
+    st.divider()
+
+    # === БЛОК 2: ЖИВОТНЫЕ ===
+    st.markdown("**🐄 Животные**")
+    total_animals = m.get('total_animals', 0) or 0
+    milking = m.get('milking_cows', 0) or 0
+    pigs = m.get('pigs_count', 0) or 0
+    poultry = m.get('poultry') or {}
+
+    if total_animals == 0 and milking == 0 and pigs == 0 and not poultry:
+        st.markdown("— Нет данных")
+    else:
+        parts = []
+        if total_animals or milking:
+            krs_str = f"КРС: {total_animals}"
+            if milking:
+                krs_str += f" (дойных: {milking})"
+            parts.append(krs_str)
+        if pigs:
+            parts.append(f"Свиньи: {pigs}")
+        if poultry:
+            ptype = poultry.get('type') or 'Птица'
+            pcount = poultry.get('count') or 0
+            parts.append(f"{ptype}: {pcount}")
+        st.markdown(" | ".join(parts))
+
+    st.divider()
+
+    # === БЛОК 3: ПЛОЩАДКИ ===
+    st.markdown("**🏭 Площадки**")
+    sites = m.get('production_sites') or []
+    if not sites:
+        st.markdown("— Нет данных")
+    else:
+        rows = []
+        for s in sites:
+            rows.append({
+                'Статус': s.get('status') or '—',
+                'Название': s.get('name') or '—',
+                'Группа': s.get('animal_group') or '—',
+                'Животных': s.get('animals_count') or 0,
+                'Расстояние': s.get('distance_from_start_km') or '—',
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # === БЛОК 4: КОНТАКТЫ ===
+    st.markdown("**📞 Контакты**")
+    contacts = m.get('contacts') or {}
+    if not contacts:
+        st.markdown("— Нет данных")
+    else:
+        contact_rows = [
+            ('Директор', contacts.get('director')),
+            ('Ветврач', contacts.get('chief_veterinarian')),
+            ('Зоотехник', contacts.get('chief_livestock_specialist')),
+            ('Бухгалтерия', contacts.get('accounting')),
+            ('Приёмная', contacts.get('reception')),
+            ('Диспетчер', contacts.get('dispatch')),
+        ]
+        for label, value in contact_rows:
+            if value:
+                st.markdown(f"**{label}:** {value}")
+
+    st.divider()
+
+    # === БЛОК 5: ФИНАНСЫ ===
+    st.markdown("**💰 Финансы**")
+    f1, f2, f3, f4 = st.columns(4)
+    with f1:
+        st.metric("Дебиторка", f"{format_int(m.get('debt_amount', 0))} BYN")
+    with f2:
+        st.metric("Суд", f"{format_int(m.get('court_amount', 0))} BYN")
+    with f3:
+        st.metric("Переплата", f"{format_int(m.get('overpay_amount', 0))} BYN")
+    with f4:
+        st.metric("Дней долга", m.get('debt_days_max', 0))
+
+    st.divider()
+
+    # === БЛОК 6: СТАТУС + МЕТКИ ===
+    st.markdown("**🏷️ Статус и метки**")
+    status = m.get('status', '—')
+    status_display = status_labels.get(status, status)
+    metki = m.get('metki', [])
+    metki_str = ' • '.join(metki) if metki else '—'
+
+    st.markdown(f"**Статус:** {status_display}")
+    st.markdown(f"**Метки:** {metki_str}")
+
+
+def render_map_subtab(summary, regions_map, filtered_codes, filters):
+    """
+    Под-таб «🗺️ Карта»: folium + кластеры + слои.
+    Слои: администрации + площадки.
+    Ленивая загрузка: карта строится только по клику.
+    """
+    try:
+        import folium
+        from folium.plugins import MarkerCluster
+        from streamlit_folium import st_folium
+    except ImportError:
+        st.error("Не установлены folium или streamlit-folium. "
+                 "Выполни: pip install folium streamlit-folium")
+        return
+
+    if not filtered_codes:
+        st.info("Нет предприятий по выбранным фильтрам")
+        return
+
+    # === ЛЕНИВАЯ ЗАГРУЗКА: КНОПКА ===
+    if 'map_loaded' not in st.session_state:
+        st.session_state['map_loaded'] = False
+
+    if not st.session_state['map_loaded']:
+        st.info(
+            f"📍 Найдено предприятий для карты: **{len(filtered_codes)}**\n\n"
+            f"Карта строится при первом клике. Это может занять несколько секунд."
+        )
+        if st.button("🗺️ Загрузить карту", type="primary", key="map_load_btn"):
+            st.session_state['map_loaded'] = True
+            st.rerun()
+        return
+
+    # Кнопка «Перестроить» (если фильтры изменились)
+    c_reload, c_info = st.columns([1, 4])
+    with c_reload:
+        if st.button("🔄 Перестроить", key="map_reload_btn"):
+            st.session_state['map_loaded'] = False
+            st.rerun()
+    with c_info:
+        st.caption(f"Предприятий на карте: **{len(filtered_codes)}**")
+
+    # === НАСТРОЙКИ КАРТЫ ===
+    st.markdown("**🎨 Настройки карты**")
+    mc1, mc2 = st.columns(2)
+    with mc1:
+        color_mode = st.radio(
+            "Цвет маркеров",
+            ['status', 'stability'],
+            format_func=lambda x: {
+                'status': 'По статусу',
+                'stability': 'По стабильности',
+            }.get(x, x),
+            key="map_color_mode",
+            horizontal=True
+        )
+    with mc2:
+        map_height = st.slider(
+            "Высота карты, px",
+            min_value=400, max_value=1000, value=600, step=50,
+            key="map_height"
+        )
+
+    # === СБОР ТОЧЕК ===
+    admin_points = []
+    site_points = []
+    no_coords = []
+
+    for key in filtered_codes:
+        m = summary.get(key, {})
+        code = m.get('company_code') or key
+        raion = m.get('raion') or ''
+        name = m.get('company_name') or '—'
+        status = m.get('status', '')
+        stab = m.get('stability')
+
+        # Ищем филиал по району
+        branches = regions_map.get(code, [])
+        target_branch = None
+        for br in branches:
+            if br.get('raion') == raion:
+                target_branch = br
+                break
+        if not target_branch and branches:
+            target_branch = branches[0]
+
+        if not target_branch:
+            no_coords.append((key, name, raion))
+            continue
+
+        lat = target_branch.get('latitude')
+        lon = target_branch.get('longitude')
+
+        if lat and lon:
+            try:
+                admin_points.append({
+                    'key': key,
+                    'lat': float(lat),
+                    'lon': float(lon),
+                    'name': name,
+                    'code': code,
+                    'raion': raion,
+                    'status': status,
+                    'stability': stab,
+                    'manager': m.get('active_manager') or m.get('manager') or '—',
+                })
+            except (ValueError, TypeError):
+                no_coords.append((key, name, raion))
+        else:
+            no_coords.append((key, name, raion))
+
+        # Площадки
+        sites = target_branch.get('production_sites') or []
+        for s in sites:
+            s_lat = s.get('latitude')
+            s_lon = s.get('longitude')
+            if s_lat and s_lon:
+                try:
+                    site_points.append({
+                        'lat': float(s_lat),
+                        'lon': float(s_lon),
+                        'name': s.get('name') or '—',
+                        'status': s.get('status') or '',
+                        'animals': s.get('animals_count') or 0,
+                        'company': name,
+                    })
+                except (ValueError, TypeError):
+                    pass
+
+    if not admin_points and not site_points:
+        st.warning("Нет точек с координатами для отображения")
+        if no_coords:
+            st.info(f"Предприятий без координат: {len(no_coords)}")
+        return
+
+    # === СОЗДАЁМ КАРТУ ===
+    all_lats = [p['lat'] for p in admin_points] + [p['lat'] for p in site_points]
+    all_lons = [p['lon'] for p in admin_points] + [p['lon'] for p in site_points]
+    center = [sum(all_lats) / len(all_lats), sum(all_lons) / len(all_lons)]
+
+    m_map = folium.Map(location=center, zoom_start=7, tiles='OpenStreetMap')
+
+    # === СЛОЙ 1: АДМИНИСТРАЦИИ ===
+    admin_layer = folium.FeatureGroup(name=f"🏢 Администрации ({len(admin_points)})")
+    admin_cluster = MarkerCluster().add_to(admin_layer)
+
+    for p in admin_points:
+        color = get_marker_color(p, color_mode)
+        popup_html = (
+            f"<b>{p['name']}</b><br>"
+            f"Код: {p['code']}<br>"
+            f"Район: {p['raion']}<br>"
+            f"Менеджер: {p['manager']}<br>"
+            f"Статус: {p['status']}<br>"
+            f"Стабильность: {p['stability'] or '—'}"
+        )
+        folium.Marker(
+            location=[p['lat'], p['lon']],
+            popup=folium.Popup(popup_html, max_width=300),
+            tooltip=p['name'],
+            icon=folium.Icon(color=color, icon='home', prefix='fa'),
+        ).add_to(admin_cluster)
+
+    admin_layer.add_to(m_map)
+
+    # === СЛОЙ 2: ПЛОЩАДКИ ===
+    if site_points:
+        site_layer = folium.FeatureGroup(name=f"🏭 Площадки ({len(site_points)})")
+        site_cluster = MarkerCluster().add_to(site_layer)
+
+        for p in site_points:
+            popup_html = (
+                f"<b>{p['name']}</b><br>"
+                f"Предприятие: {p['company']}<br>"
+                f"Статус: {p['status']}<br>"
+                f"Животных: {p['animals']}"
+            )
+            folium.Marker(
+                location=[p['lat'], p['lon']],
+                popup=folium.Popup(popup_html, max_width=300),
+                tooltip=p['name'],
+                icon=folium.Icon(color='cadetblue', icon='industry', prefix='fa'),
+            ).add_to(site_cluster)
+
+        site_layer.add_to(m_map)
+
+    # === КОНТРОЛЬ СЛОЁВ ===
+    folium.LayerControl(collapsed=False).add_to(m_map)
+
+    # === ОТОБРАЖЕНИЕ ===
+    st_folium(m_map, height=map_height, width=None, key="enterprises_map")
+
+    # === СПИСОК БЕЗ КООРДИНАТ ===
+    if no_coords:
+        st.divider()
+        st.markdown(f"**📍 Предприятия без координат ({len(no_coords)})**")
+        no_coords_rows = [
+            {
+                'Код': summary.get(k, {}).get('company_code') or k,
+                'Название': n,
+                'Район': r,
+            }
+            for k, n, r in no_coords
+        ]
+        st.dataframe(pd.DataFrame(no_coords_rows), use_container_width=True, hide_index=True)
+
+
+def get_marker_color(point, color_mode):
+    """Возвращает цвет маркера для folium."""
+    if color_mode == 'status':
+        status = point.get('status', '')
+        return {
+            'new': 'green',
+            'returned': 'lightgreen',
+            'working': 'darkgreen',
+            'passive': 'orange',
+            'lost': 'red',
+            'potential': 'blue',
+        }.get(status, 'gray')
+    else:  # stability
+        stab = point.get('stability')
+        return {
+            1: 'green',
+            2: 'orange',
+            3: 'red',
+        }.get(stab, 'gray')
+
+
+def render_coverage_subtab(df, summary, regions_map, filtered_codes):
+    """
+    Под-таб «📊 Покрытие»: таблицы + диаграммы + километраж.
+    Группы покрытия: Рабочие / Нерабочие / Другие.
+    Формула: Рабочие / (Рабочие + Нерабочие) × 100%.
+    """
+    if not filtered_codes:
+        st.info("Нет предприятий по выбранным фильтрам")
+        return
+
+    # === СБОР ДАННЫХ ===
+    # Для каждого предприятия — определяем группу покрытия
+    group_labels = {
+        'working': '✅ Рабочие',
+        'non_working': '⚠️ Нерабочие',
+        'other': '⛔ Другие',
+    }
+    group_order = ['working', 'non_working', 'other']
+
+    # Агрегация по районам
+    raion_stats = {}
+    # Агрегация по областям
+    oblast_stats = {}
+
+    total_km = 0.0
+    km_count = 0
+
+    for key in filtered_codes:
+        m = summary.get(key, {})
+        code = m.get('company_code') or key
+        raion = m.get('raion') or '—'
+        oblast = m.get('oblast') or '—'
+        group = m.get('coverage_group', 'other')
+
+        # Ищем филиал для километража
+        branches = regions_map.get(code, [])
+        target_branch = None
+        for br in branches:
+            if br.get('raion') == raion:
+                target_branch = br
+                break
+        if not target_branch and branches:
+            target_branch = branches[0]
+
+        distance = 0.0
+        if target_branch:
+            d = target_branch.get('distance')
+            if d:
+                try:
+                    distance = float(d)
+                    total_km += distance
+                    km_count += 1
+                except (ValueError, TypeError):
+                    pass
+
+        # Район
+        if raion not in raion_stats:
+            raion_stats[raion] = {'working': 0, 'non_working': 0, 'other': 0, 'total': 0, 'km': 0.0}
+        raion_stats[raion][group] = raion_stats[raion].get(group, 0) + 1
+        raion_stats[raion]['total'] += 1
+        raion_stats[raion]['km'] += distance
+
+        # Область
+        if oblast not in oblast_stats:
+            oblast_stats[oblast] = {'working': 0, 'non_working': 0, 'other': 0, 'total': 0, 'km': 0.0}
+        oblast_stats[oblast][group] = oblast_stats[oblast].get(group, 0) + 1
+        oblast_stats[oblast]['total'] += 1
+        oblast_stats[oblast]['km'] += distance
+
+    # === KPI ВЕРХНИЙ РЯД ===
+    total_working = sum(s['working'] for s in raion_stats.values())
+    total_non_working = sum(s['non_working'] for s in raion_stats.values())
+    total_other = sum(s['other'] for s in raion_stats.values())
+    total_all = total_working + total_non_working + total_other
+
+    denominator = total_working + total_non_working
+    coverage_pct = (total_working / denominator * 100) if denominator > 0 else 0.0
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.markdown(
+            f'<div class="metric-box"><h3>✅ Рабочие</h3>'
+            f'<p>{total_working}</p></div>',
+            unsafe_allow_html=True
+        )
+    with k2:
+        st.markdown(
+            f'<div class="metric-box"><h3>⚠️ Нерабочие</h3>'
+            f'<p>{total_non_working}</p></div>',
+            unsafe_allow_html=True
+        )
+    with k3:
+        st.markdown(
+            f'<div class="metric-box"><h3>⛔ Другие</h3>'
+            f'<p>{total_other}</p></div>',
+            unsafe_allow_html=True
+        )
+    with k4:
+        st.markdown(
+            f'<div class="metric-box"><h3>📊 Покрытие</h3>'
+            f'<p>{coverage_pct:.1f}%</p></div>',
+            unsafe_allow_html=True
+        )
+
+    st.divider()
+
+    # === ТАБЛИЦА ПО РАЙОНАМ ===
+    st.markdown("**📍 Покрытие по районам**")
+
+    raion_rows = []
+    for raion, s in raion_stats.items():
+        denom = s['working'] + s['non_working']
+        pct = (s['working'] / denom * 100) if denom > 0 else 0.0
+        raion_rows.append({
+            'Район': raion,
+            'Всего': s['total'],
+            'Рабочих': s['working'],
+            'Нерабочих': s['non_working'],
+            'Других': s['other'],
+            'Покрытие, %': round(pct, 1),
+            'Км': round(s['km'], 1),
+        })
+
+    df_raion = pd.DataFrame(raion_rows).sort_values('Покрытие, %', ascending=False)
+    st.dataframe(df_raion, use_container_width=True, hide_index=True)
+    st.caption(f"Всего районов: {len(df_raion)}")
+
+    st.divider()
+
+    # === ТАБЛИЦА ПО ОБЛАСТЯМ ===
+    st.markdown("**🗺️ Покрытие по областям**")
+
+    oblast_rows = []
+    for oblast, s in oblast_stats.items():
+        denom = s['working'] + s['non_working']
+        pct = (s['working'] / denom * 100) if denom > 0 else 0.0
+        oblast_rows.append({
+            'Область': oblast,
+            'Всего': s['total'],
+            'Рабочих': s['working'],
+            'Нерабочих': s['non_working'],
+            'Других': s['other'],
+            'Покрытие, %': round(pct, 1),
+            'Км': round(s['km'], 1),
+        })
+
+    df_oblast = pd.DataFrame(oblast_rows).sort_values('Покрытие, %', ascending=False)
+    st.dataframe(df_oblast, use_container_width=True, hide_index=True)
+    st.caption(f"Всего областей: {len(df_oblast)}")
+
+    st.divider()
+
+    # === ДИАГРАММЫ ===
+    st.markdown("**📊 Диаграммы**")
+    chart1, chart2 = st.columns(2)
+
+    with chart1:
+        st.markdown("**Покрытие по районам (топ-15)**")
+        top_raions = df_raion.head(15)
+        if not top_raions.empty:
+            fig = px.bar(
+                top_raions,
+                x='Покрытие, %',
+                y='Район',
+                orientation='h',
+                color='Покрытие, %',
+                color_continuous_scale='RdYlGn',
+                range_color=[0, 100],
+            )
+            fig.update_layout(
+                showlegend=False,
+                coloraxis_showscale=False,
+                height=500,
+                margin=dict(l=200, r=20),
+                yaxis=dict(autorange='reversed'),
+            )
+            st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
+
+    with chart2:
+        st.markdown("**Распределение по группам**")
+        pie_data = pd.DataFrame({
+            'Группа': ['✅ Рабочие', '⚠️ Нерабочие', '⛔ Другие'],
+            'Кол-во': [total_working, total_non_working, total_other],
+        })
+        pie_data = pie_data[pie_data['Кол-во'] > 0]
+        if not pie_data.empty:
+            fig = px.pie(
+                pie_data,
+                values='Кол-во',
+                names='Группа',
+                color='Группа',
+                color_discrete_map={
+                    '✅ Рабочие': '#58D68D',
+                    '⚠️ Нерабочие': '#F5B041',
+                    '⛔ Другие': '#EC7063',
+                },
+            )
+            fig.update_traces(
+                hovertemplate='<b>%{label}</b><br>%{value} шт. (%{percent})<extra></extra>'
+            )
+            fig.update_layout(height=500)
+            st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False})
+
+    st.divider()
+
+    # === КИЛОМЕТРАЖ ===
+    st.markdown("**🚗 Километраж**")
+    km1, km2, km3 = st.columns(3)
+    with km1:
+        st.metric("Общий километраж", f"{total_km:.0f} км")
+    with km2:
+        st.metric("Предприятий с расстоянием", km_count)
+    with km3:
+        avg_km = (total_km / km_count) if km_count > 0 else 0
+        st.metric("Среднее расстояние", f"{avg_km:.1f} км")
+
+
+def render_enterprises_tab(df, summary, regions_map, user_role, user_binding):
+    """
+    Главная функция вкладки «📚 Картотека».
+    Объединяет 3 под-таба: Карточки / Карта / Покрытие.
+
+    - df — DataFrame (для карточки)
+    - summary — dict {code|raion: metrics}
+    - regions_map — dict {code: [branches]} из load_regions()
+    - user_role — 'super_admin' / 'admin' / 'manager' / 'guest'
+    - user_binding — привязка менеджера
+    """
+    # === ПРОВЕРКА ДОСТУПА ===
+    if user_role == 'guest':
+        st.warning("У вас нет доступа к картотеке предприятий")
+        return
+
+    # === ДОСТУПНЫЕ РАЙОНЫ / ПРЕДПРИЯТИЯ ===
+    allowed_raions = get_allowed_raions(summary, regions_map, user_role, user_binding)
+    allowed_codes = get_allowed_codes(summary, regions_map, user_role, user_binding)
+
+    # === ВРЕМЕННАЯ ДИАГНОСТИКА ===
+    with st.expander("🐛 Диагностика", expanded=False):
+        st.write(f"summary keys: {len(summary)}")
+        st.write(f"regions_map keys: {len(regions_map)}")
+        st.write(f"allowed_codes: {len(allowed_codes) if allowed_codes is not None else 'None (все)'}")
+        st.write(f"allowed_raions: {len(allowed_raions) if allowed_raions is not None else 'None (все)'}")
+
+        # Пример: первый ключ summary и его company_code
+        if summary:
+            first_key = list(summary.keys())[0]
+            first_m = summary[first_key]
+            st.write(f"Первый ключ summary: `{first_key}`")
+            st.write(f"Его company_code: `{first_m.get('company_code')}`")
+            st.write(f"Есть ли в regions_map: {first_m.get('company_code') in regions_map}")
+
+        # Пример: первый ключ regions_map
+        if regions_map:
+            first_code = list(regions_map.keys())[0]
+            st.write(f"Первый ключ regions_map: `{first_code}`")
+            st.write(f"Ветки: {len(regions_map[first_code])}")
+            st.write(f"Первая ветка: {regions_map[first_code][0]}")
+
+    if allowed_codes is not None and not allowed_codes:
+        st.info("Нет доступных предприятий")
+        return
+
+    # === ЗАГОЛОВОК ===
+    st.subheader("📚 Картотека предприятий")
+    st.caption("Список предприятий с карточками, картой и покрытием")
+
+    # === ФИЛЬТРЫ ===
+    filters = render_enterprise_filters(
+        summary, regions_map,
+        allowed_raions, allowed_codes,
+        user_role
+    )
+
+    # === ПРИМЕНЯЕМ ФИЛЬТРЫ ===
+    filtered_codes = apply_enterprise_filters(summary, regions_map, filters)
+
+    st.caption(f"Найдено предприятий: **{len(filtered_codes)}**")
+
+    # === СБРОС ПАГИНАЦИИ ПРИ СМЕНЕ ФИЛЬТРА ===
+    filter_signature = (
+        tuple(filters.get('raions') or []),
+        tuple(filters.get('statuses') or []),
+        tuple(str(x) for x in (filters.get('stabilities') or [])),
+        tuple(filters.get('animal_types') or []),
+        filters.get('coords'),
+        tuple(filters.get('managers') or []),
+        filters.get('search') or '',
+        filters.get('sort') or 'name',
+    )
+    if st.session_state.get('ent_filter_signature') != filter_signature:
+        st.session_state['ent_filter_signature'] = filter_signature
+        st.session_state['ent_cards_page'] = 1
+        st.session_state['map_loaded'] = False
+
+    # === ТРИ ТАБА ===
+    tab_cards, tab_map, tab_coverage = st.tabs([
+        "📋 Карточки",
+        "🗺️ Карта",
+        "📊 Покрытие",
+    ])
+
+    with tab_cards:
+        render_cards_subtab(df, summary, regions_map, filtered_codes)
+
+    with tab_map:
+        render_map_subtab(summary, regions_map, filtered_codes, filters)
+
+    with tab_coverage:
+        render_coverage_subtab(df, summary, regions_map, filtered_codes)
+
+
 def main():
     if not check_auth():
         return
@@ -1648,10 +2772,31 @@ def main():
     plans_settings_check = data_loader.get_plans_settings()
     plans_enabled = bool(plans_settings_check.get('enabled_plans', []))
 
-    # Фильтруем USER_TABS — убираем tab0, если планы отключены
+    # Проверяем — включена ли картотека
+    admin_settings_for_tabs = data_loader.get_admin_settings()
+    allow_view_enterprises = admin_settings_for_tabs.get('allow_view_enterprises', False)
+    allow_admins_enterprises = admin_settings_for_tabs.get('allow_admins_enterprises', False)
+
+    # Видимость картотеки по ролям
+    if user_role == 'super_admin':
+        enterprises_visible = True  # суперадмин — всегда
+    elif user_role == 'admin':
+        enterprises_visible = allow_view_enterprises and allow_admins_enterprises
+    elif user_role == 'manager':
+        enterprises_visible = allow_view_enterprises
+    else:  # guest
+        enterprises_visible = False
+
+    # Фильтруем USER_TABS
     base_tabs = USER_TABS
+
+    # Убираем tab0, если планы отключены
     if not plans_enabled:
-        base_tabs = [(k, v) for k, v in USER_TABS if k != 'tab0']
+        base_tabs = [(k, v) for k, v in base_tabs if k != 'tab0']
+
+    # Убираем tab8, если картотека скрыта
+    if not enterprises_visible:
+        base_tabs = [(k, v) for k, v in base_tabs if k != 'tab8']
 
     if 'all' in user_tabs:
         visible_user_tabs = base_tabs
@@ -1668,14 +2813,9 @@ def main():
         return
 
     tab_objects = st.tabs([v for _, v in visible_tabs])
-    # Summary — один раз для всех вкладок
-    admin_settings = data_loader.get_admin_settings()
-    trust_limits = data_loader.load_trust_limits()
-    summary = data_loader.get_summary_cached(
-        df,
-        admin_settings=admin_settings,
-        trust_limits=trust_limits,
-    )
+    # Summary и Regions — кэшируются в памяти Streamlit для мгновенного отклика
+    admin_settings, trust_limits, summary, regions_map = get_cached_summary_and_regions(df)
+
     tab_map = {k: tab_objects[i] for i, (k, _) in enumerate(visible_tabs)}
     
     # ===== TAB0: ПЛАН =====
@@ -1748,7 +2888,7 @@ def main():
             else:
                 total_count = sum(
                     1 for m in summary.values()
-                    if m.get('manager') == selected_manager
+                    if (m.get('active_manager') or m.get('manager')) == selected_manager
                 )
 
             # Статусы для ряда 1–2 — из cat_counts (Способ 1)
@@ -1846,7 +2986,7 @@ def main():
                     over_t3 = 0
 
                     for code, m in summary.items():
-                        if selected_manager != 'Все менеджеры' and m.get('manager') != selected_manager:
+                        if selected_manager != 'Все менеджеры' and (m.get('active_manager') or m.get('manager')) != selected_manager:
                             continue
                         debt = m.get('debt_amount', 0)
                         if debt >= t3:
@@ -1896,9 +3036,11 @@ def main():
                 display['status_display'] = display['status'].map(status_map).fillna(display['status'])
 
                 display = display[['company_code', 'company_name', 'oblast', 'raion', 'manager',
+                                    'debt_author',
                                     'debt_amount', 'court_amount', 'overpay_amount',
                                     'status_display', 'metki']]
                 display.columns = ['Код', 'Название', 'Область', 'Район', 'Менеджер',
+                                    'Автор долга',
                                     'Дебиторка, BYN', 'В суде, BYN', 'Переплата, BYN',
                                     'Статус', 'Метки']
 
@@ -1927,7 +3069,7 @@ def main():
             # Считаем предприятия с превышением порогов
             over_limit_codes = []
             for code, m in summary.items():
-                if selected_manager != 'Все менеджеры' and m.get('manager') != selected_manager:
+                if selected_manager != 'Все менеджеры' and (m.get('active_manager') or m.get('manager')) != selected_manager:
                     continue
                 debt = m.get('debt_amount', 0)
                 if debt >= trust_limits.get('threshold_1', 5000):
@@ -1955,7 +3097,7 @@ def main():
             overpay_count = sum(
                 1 for c, m in summary.items()
                 if m.get('overpay_amount', 0) > 0.5
-                and (selected_manager == 'Все менеджеры' or m.get('manager') == selected_manager)
+                and (selected_manager == 'Все менеджеры' or (m.get('active_manager') or m.get('manager')) == selected_manager)
             )
             tab_names.append(f"💸 Переплаты ({overpay_count})")
 
@@ -1987,7 +3129,8 @@ def main():
                         rows.append({
                             'Код': m.get('company_code') or code,
                             'Название': m.get('company_name', ''),
-                            'Менеджер': m.get('manager', ''),
+                            'Менеджер': m.get('active_manager') or m.get('manager', ''),
+                            'Автор долга': data_loader.format_debt_authors(m),
                             'Район': m.get('raion', ''),
                             'Дебиторка': format_int(m.get('debt_amount', 0)),
                             'days_col': m.get('last_gap', 0) if cat == 'returned'
@@ -2204,7 +3347,8 @@ def main():
                             rows.append({
                                 'Код': m.get('company_code') or code,
                                 'Название': m.get('company_name', ''),
-                                'Менеджер': m.get('manager', ''),
+                                'Менеджер': m.get('active_manager') or m.get('manager', ''),
+                                'Автор долга': data_loader.format_debt_authors(m),
                                 'Район': m.get('raion', ''),
                                 'Дебиторка': format_int(debt),
                                 'Дней долга': m.get('debt_days_max', 0),
@@ -2221,7 +3365,7 @@ def main():
                 overpay_list = [
                     (code, m) for code, m in summary.items()
                     if m.get('overpay_amount', 0) > 0.5
-                    and (selected_manager == 'Все менеджеры' or m.get('manager') == selected_manager)
+                    and (selected_manager == 'Все менеджеры' or (m.get('active_manager') or m.get('manager')) == selected_manager)
                 ]
 
                 if not overpay_list:
@@ -2232,7 +3376,8 @@ def main():
                         rows.append({
                             'Код': m.get('company_code') or code,
                             'Название': m.get('company_name', ''),
-                            'Менеджер': m.get('manager', ''),
+                            'Менеджер': m.get('active_manager') or m.get('manager', ''),
+                            'Автор долга': data_loader.format_debt_authors(m),
                             'Район': m.get('raion', ''),
                             'Переплата': format_int(m.get('overpay_amount', 0)),
                         })
@@ -2244,6 +3389,15 @@ def main():
             # Управление метками и лимитами
             st.divider()
             render_admin_settings(summary, selected_manager)
+
+    # ===== TAB8: КАРТОТЕКА =====
+    if 'tab8' in tab_map:
+        with tab_map['tab8']:
+            render_enterprises_tab(
+                df, summary, regions_map,
+                user_role=user_role,
+                user_binding=user_binding,
+            )
 
     # ===== TAB2: РАЙОНЫ =====
     if 'tab2' in tab_map:

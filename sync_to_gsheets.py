@@ -1,3 +1,4 @@
+from pathlib import Path
 """
 Синхронизация Excel → Google Sheets.
 Дополнительно переносит примечания к столбцу V (частичные оплаты)
@@ -13,11 +14,11 @@ import sys
 import openpyxl
 
 # === НАСТРОЙКИ ===
-EXCEL_PATH = r"C:\ЦЕНТР ИЗЖ\Х\!-Х12.1.xlsm"
+EXCEL_PATH = str((Path(__file__).resolve().parent.parent / "CENTER_IZH_X" / "!-Х12.1.xlsm"))
 SHEET_NAME = "ИСХОДНЫЕ ДАННЫЕ"
 REGIONS_SHEET_NAME = "Районы"
 REGIONS_WORKSHEET_NAME = "Regions"
-CREDENTIALS_FILE = r"C:\X12\service-account.json"
+CREDENTIALS_FILE = str((Path(__file__).resolve().parent / "service-account.json"))
 SPREADSHEET_ID = "1AWSwJECekzgfvbYlBsBk-Ws78hpNp5TC7VSPdvv0Nso"
 WORKSHEET_NAME = "Data"
 
